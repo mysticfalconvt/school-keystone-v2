@@ -39,7 +39,12 @@ const EVALUATE_RESPONSE_TOOL: Tool = {
         suggested_followup: {
           type: 'string',
           description:
-            'A follow-up question to get the missing information (empty if complete)',
+            'A follow-up DATA REQUEST that another database query can answer, phrased as an instruction (e.g. "Get callbackAssignedCount for each staff member for December"). Empty if complete. Never a question for the user.',
+        },
+        ask_user: {
+          type: 'string',
+          description:
+            'Only when the question CANNOT be answered without the user clarifying something - an ambiguous or unknown name, an unclear time period. The question to show the user, e.g. "I could not find anyone named Dan Griffith. Did you mean Daniel Griffith?". Leave empty otherwise. When set, no further queries are run.',
         },
       },
       required: ['score', 'is_complete'],
@@ -134,7 +139,22 @@ export class QueryGeneratorService {
 
   // Token/character limits for context management
   private readonly MAX_RESULT_CHARS = 4000; // ~1000 tokens - more conservative
-  private readonly MAX_TOKENS = 2000; // Max tokens for LLM responses
+  // Response budgets. These include the model's thinking, which the server
+  // counts against the same max_tokens as the answer. The old values (500 for
+  // tool steps, 1000 for the query, 2000 here) were sized for the answer alone;
+  // a reasoning model regularly spent 120-780 tokens thinking on a step and on
+  // one query step all 998 of 1000, leaving no room for the tool call. A budget
+  // is a ceiling, not a cost: a model that does not think stops early.
+  private readonly MAX_TOKENS = 6000; // Explanation step
+  private readonly TOOL_STEP_MAX_TOKENS = 4000; // identify_schema_types, evaluate_response
+  private readonly QUERY_MAX_TOKENS = 6000; // generate_graphql_query
+  // Characters of result JSON per token. See calculateTruncationLimit.
+  private readonly CHARS_PER_TOKEN = 2;
+  // How many times explaining is retried with half the data when the server
+  // says the prompt does not fit.
+  private readonly MAX_CONTEXT_RETRIES = 2;
+  private readonly TOKEN_BUDGET_HINT =
+    'This already includes one retry at double the budget; if it keeps happening, the model is thinking more than the budgets in queryGenerator.ts allow.';
   private readonly MAX_ITERATIONS = 4; // Refinement passes, and error repairs
   private readonly MIN_SCORE_THRESHOLD = 6; // Minimum score to consider complete
   private readonly MAX_TOOL_ATTEMPTS = 2; // Retries when a model botches a tool call
@@ -358,7 +378,7 @@ Use the identify_schema_types tool to specify which types are needed.`;
       tools: [IDENTIFY_TYPES_TOOL],
       tool_choice: 'required',
       temperature: 0.2,
-      max_tokens: 500, // Type identification should be brief
+      max_tokens: this.TOOL_STEP_MAX_TOKENS,
     });
 
     const choice = response.choices[0];
@@ -367,7 +387,11 @@ Use the identify_schema_types tool to specify which types are needed.`;
       !choice.message.tool_calls ||
       choice.message.tool_calls.length === 0
     ) {
-      throw new Error('LLM did not identify types using the tool');
+      throw new Error(
+        choice?.finish_reason === 'length'
+          ? `LLM did not identify types: it used its whole token budget without calling the tool (most likely thinking). ${this.TOKEN_BUDGET_HINT}`
+          : 'LLM did not identify types using the tool',
+      );
     }
 
     const toolCall = choice.message.tool_calls[0];
@@ -548,10 +572,16 @@ Callback Assignment Terminology (CRITICAL):
 - Callbacks have a teacher (who assigned it) and student (who needs to complete it)
 
 Callback Query Rules for Teachers:
-- When a TEACHER asks "my callbacks" or "callbacks I assigned", query callbacks table with teacher filter
+- When a TEACHER asks "my callbacks" or "callbacks I assigned" and wants to SEE them, query callbacks table with teacher filter
 - CORRECT: query { callbacks(where: { teacher: { id: { equals: "..." } } }) { id title student { name } dateAssigned } }
 - callbackCount on User is for STUDENTS (callbacks assigned TO them), not teachers
-- For counting teacher's callbacks: query callbacks table with teacher filter and count results
+- For COUNTING callbacks, never fetch the callback rows and count them. Use the live counts on User,
+  with the date range or open/closed filter INSIDE the count:
+  - callbackAssignedCount = callbacks a staff member GAVE
+  - callbackItemsCount = callbacks a student RECEIVED
+- "Which teacher gave the most callbacks in December" is answered like this, NOT by listing December's callbacks:
+  query { users(where: { isStaff: { equals: true } }) { id name callbackAssignedCount(where: { dateAssigned: { gte: "2026-12-01T00:00:00.000Z", lt: "2027-01-01T00:00:00.000Z" } }) } }
+  Fetching every callback row for a month returned 936 rows, too many to fit, and the answer failed.
 
 PBIS Card Rules:
 - Card counts on User are RELATIONSHIP counts, computed live. They are always accurate.
@@ -625,6 +655,12 @@ Counting and Ranking Rules:
 - Prefer a *Count field with a where filter over fetching rows and counting them
   yourself. counts are computed by the database and are exact; counting rows in a
   large JSON payload by eye is unreliable and has produced wrong answers.
+- For "most", "least", "top" or "how many per person" questions, select the LIST
+  OF PEOPLE with the matching *Count(where: ...) field. Never fetch the
+  underlying rows (cards, callbacks) to count them.
+- NO *Count field can be used in orderBy - not card counts, not callback counts,
+  none of them. Sorting by one fails validation. Fetch the people with their
+  count and let the explanation step find the highest.
 - Read the field description before using a count. Several counts mean "all time"
   unless you pass a filter - asking for "open" or "outstanding" and then using an
   unfiltered count is a silent error that returns a plausible but wrong number.
@@ -660,6 +696,17 @@ Name and Display Rules:
 - The name field for users includes BOTH first and last name (e.g., "John Smith")
 - For searches: use { name: { contains: "John", mode: insensitive } } to find partial matches
 - ALWAYS use mode: insensitive for all name searches to handle case variations
+- CRITICAL - names in questions are often nicknames or misspelled. "Dan Griffith"
+  is stored as "Daniel Griffith"; "Ted Chitamber" is stored as "Ted Chitambar".
+  A contains filter on the FULL name as typed finds nobody in both cases.
+- So when looking a person up by name, filter on the LAST NAME ONLY and fetch
+  the name back so the right person can be picked from the candidates:
+  WRONG:   users(where: { name: { contains: "Dan Griffith", mode: insensitive } })
+  CORRECT: users(where: { name: { contains: "Griffith", mode: insensitive }, isStaff: { equals: true } }) { id name }
+- For several people, use OR with each last name:
+  users(where: { OR: [{ name: { contains: "Griffith", mode: insensitive } }, { name: { contains: "Chitambar", mode: insensitive } }] }) { id name }
+- If more than one person matches a last name, keep them all in the result and
+  let the explanation say which one matches the question, or that it is unclear.
 - For teacher/student relationships: questions like "what teachers does John Smith have" mean checking block1Teacher, block2Teacher, etc.
 - For class rosters: questions like "what students does Mr Smith have" mean checking block1Students, block2Students, etc.
 
@@ -710,12 +757,19 @@ Call the generate_graphql_query tool with a "query" argument whose value is the 
         tools: [GRAPHQL_TOOL],
         tool_choice: 'required',
         temperature: 0.2,
-        max_tokens: 1000, // Queries should be concise
+        max_tokens: this.QUERY_MAX_TOKENS,
       });
 
       const toolCall = response.choices[0]?.message?.tool_calls?.[0];
       if (!toolCall) {
-        lastFailure = 'the model replied without calling the tool';
+        // Two different failures used to share one message. "Replied without
+        // calling the tool" sends whoever reads the log looking at the prompt;
+        // running out of tokens mid-thought is a budget problem, and the
+        // client has already retried it once at double the budget.
+        lastFailure =
+          response.choices[0]?.finish_reason === 'length'
+            ? `the model used its whole token budget without calling the tool (most likely thinking). ${this.TOKEN_BUDGET_HINT}`
+            : 'the model replied without calling the tool';
         console.warn(`⚠️ Query generation attempt ${attempt}: ${lastFailure}`);
         continue;
       }
@@ -726,6 +780,17 @@ Call the generate_graphql_query tool with a "query" argument whose value is the 
         lastFailure = `the tool call did not include a "query" string (arguments: ${String(
           toolCall.function.arguments,
         ).substring(0, 300)})`;
+        console.warn(`⚠️ Query generation attempt ${attempt}: ${lastFailure}`);
+        continue;
+      }
+
+      // contains: "" matches every row. It is never what a question meant, and
+      // it is what a follow-up looks like when it was really a question for
+      // the user ("check the spelling of the names") turned into a query: it
+      // fetched all 587 users.
+      if (hasEmptyStringFilter(queryArgs.query)) {
+        lastFailure =
+          'the query filters on an empty string (contains: ""), which matches every row. Filter on the actual value, or leave the filter out';
         console.warn(`⚠️ Query generation attempt ${attempt}: ${lastFailure}`);
         continue;
       }
@@ -888,12 +953,14 @@ Guidelines:
 8. CRITICAL: Format your response using Markdown - use headers (##, ###), lists (-, *), **bold**, and proper formatting for readability
 
 Name Display Rules:
-9. When displaying names, use FIRST NAME ONLY for brevity and friendliness (e.g., "John" not "John Smith")
-10. Extract the first name from the full name field (names are stored as "FirstName LastName")
+9. ALWAYS refer to people by their FULL NAME exactly as it appears in the data (e.g., "John Smith", not "John").
+   First names alone are ambiguous in a school this size, and readers found them annoying.
+10. If the question used a different spelling or a nickname ("Dan" for "Daniel"), use the name from the data
+    and say which record you matched (e.g., "Daniel Griffith (the closest match for 'Dan Griffith')").
 
 Terminology Rules:
 11. Use "callback assignment" or "late assignment" instead of just "callback" when explaining to make it clear
-12. Example: "John has 3 callback assignments" or "Sarah has 2 late assignments" (NOT "John has 3 callbacks")
+12. Example: "John Smith has 3 callback assignments" or "Sarah Jones has 2 late assignments" (NOT "John Smith has 3 callbacks")
 13. PBIS cards can be referred to as "PBIS cards" or "positive behavior cards"
 
 Counting And Ranking Rules (CRITICAL - this is where answers go wrong):
@@ -966,14 +1033,34 @@ Please explain what this data tells us in answer to the user's question. Format 
     isComplete: boolean;
     missingInfo?: string;
     suggestedFollowup?: string;
+    askUser?: string;
   }> {
     const systemPrompt = `You are a quality evaluator for question-answering systems. Your job is to determine if a response adequately answers the user's original question.
 
-CRITICAL RULES:
-1. If the response is incomplete (is_complete = false), you MUST provide a suggested_followup question
-2. If results are empty or no data found, suggest trying alternate spellings, checking if the person is a student vs staff, or broadening the search
-3. If data exists but doesn't answer the question, suggest what additional information is needed
-4. The suggested_followup should be a clear, actionable question that can be used to refine the search`;
+WHAT YOU ARE JUDGING:
+- Only whether the data that was fetched, and the explanation written from it,
+  answer the question that was asked.
+- If the query fetched the right records and the explanation answers from them,
+  the answer is COMPLETE. Score it 7 or higher, even if you would have phrased
+  it differently.
+- Do NOT ask to verify, double-check, re-confirm or re-fetch data that is already
+  in the results. The data comes straight from the database; it is not in doubt.
+  "Verify the data for James" or "provide the full list to make sure" are not
+  missing information. They have caused several pointless extra queries after a
+  correct first answer.
+
+WHEN IT IS NOT COMPLETE:
+1. If more DATA would answer it, put an instruction for the next database query
+   in suggested_followup - what to fetch, not a question for a person.
+2. If results are empty for a person's name, the next query should search by
+   LAST NAME ONLY (names are often nicknames or misspelled: "Dan" is stored as
+   "Daniel"). Say that in suggested_followup.
+3. If the question cannot be answered without the user clarifying something -
+   an ambiguous name, an unclear time period - put the question for the USER in
+   ask_user and leave suggested_followup empty. Nothing else will be queried.
+   Never put a question meant for the user into suggested_followup: it gets run
+   as a database query, and "check if the names are spelled correctly" once
+   fetched every user in the school.`;
 
     const isEmpty =
       allData.length === 0 ||
@@ -998,7 +1085,7 @@ ${
 Evaluate whether this explanation fully answers the original question. Use the evaluate_response tool.
 ${
   isEmpty
-    ? 'IMPORTANT: Since no data was found, you MUST provide a suggested_followup with alternative search strategies.'
+    ? 'IMPORTANT: Since no data was found, provide a suggested_followup with an alternative search (for a person: last name only), or ask_user if only the user can resolve it.'
     : ''
 }`;
 
@@ -1011,7 +1098,7 @@ ${
       tools: [EVALUATE_RESPONSE_TOOL],
       tool_choice: 'required',
       temperature: 0.3,
-      max_tokens: 500,
+      max_tokens: this.TOOL_STEP_MAX_TOKENS,
     });
 
     const choice = response.choices[0];
@@ -1045,6 +1132,21 @@ ${
       );
     }
 
+    // A question for the user ends the loop; nothing below applies.
+    const askUser =
+      typeof args.ask_user === 'string' && args.ask_user.trim()
+        ? args.ask_user.trim()
+        : undefined;
+    if (!args.is_complete && askUser) {
+      console.log(`? Needs the user: ${askUser}`);
+      return {
+        score: args.score,
+        isComplete: false,
+        missingInfo: args.missing_information,
+        askUser,
+      };
+    }
+
     // If incomplete but no followup provided, generate one based on missing info
     let suggestedFollowup = args.suggested_followup;
     if (!args.is_complete && !suggestedFollowup) {
@@ -1067,6 +1169,91 @@ ${
   }
 
   /**
+   * Explain, and if the server says the prompt does not fit its context, try
+   * again with half as much result data - at most MAX_CONTEXT_RETRIES times.
+   *
+   * The character budget is an estimate and tokenisation varies by model and by
+   * what the JSON contains. When the estimate is wrong the old behaviour was to
+   * fail the whole question (three times in a row, for the same question).
+   */
+  private async explainWithinContext(
+    question: string,
+    queries: string,
+    combinedData: any,
+    model: string,
+    truncationLimit: number,
+  ): Promise<string> {
+    let limit = truncationLimit;
+    for (let attempt = 0; ; attempt++) {
+      const dataToExplain = this.truncateResults(combinedData, limit);
+      try {
+        return await this.explainResults(question, queries, dataToExplain, model, limit);
+      } catch (error) {
+        if (!isContextOverflowError(error) || attempt >= this.MAX_CONTEXT_RETRIES) {
+          throw error;
+        }
+        const halved = Math.max(1000, Math.floor(limit / 2));
+        if (halved >= limit) throw error;
+        console.warn(
+          `⚠️ Explanation prompt did not fit the model's context; retrying with ${halved} chars of results instead of ${limit}.`,
+        );
+        limit = halved;
+      }
+    }
+  }
+
+  /**
+   * When a name filter typed by the user matched nobody, run the query again
+   * with a looser name: the last word ("Dan Griffith" -> "Griffith"), and if
+   * that still finds nobody, a prefix of it ("Chitamber" -> "Chitam", which
+   * finds "Chitambar"). Returns null when nothing needed relaxing or relaxing
+   * found nobody either, so the original (empty) result stands.
+   */
+  private async relaxUnmatchedNames(
+    query: string,
+    variables: Record<string, any> | undefined,
+    data: any,
+  ): Promise<{ query: string; data: any; note: string } | null> {
+    const unmatched = unmatchedNameLiterals(query, data);
+    if (unmatched.length === 0) return null;
+
+    for (const level of [1, 2] as const) {
+      const replacements = new Map<string, string>();
+      for (const literal of unmatched) {
+        const looser = relaxNameLiteral(literal, level);
+        if (looser) replacements.set(literal, looser);
+      }
+      if (replacements.size === 0) continue;
+
+      const relaxedQuery = rewriteNameLiterals(query, replacements);
+      if (relaxedQuery === query) continue;
+
+      try {
+        const result = await this.graphql.query({ query: relaxedQuery, variables });
+        if (result.errors?.length || !result.data) continue;
+
+        const names = collectNames(result.data).map((n) => n.toLowerCase());
+        const found = [...replacements.values()].some((term) =>
+          names.some((n) => n.includes(term.toLowerCase())),
+        );
+        if (!found) continue;
+
+        const described = [...replacements.entries()]
+          .map(([from, to]) => `"${from}" -> "${to}"`)
+          .join(', ');
+        return {
+          query: relaxedQuery,
+          data: result.data,
+          note: `no exact match for the name as typed, so it was searched more loosely (${described}). Pick the person who matches the question, and say which record was used`,
+        };
+      } catch (error) {
+        console.warn('Relaxed name query failed, keeping the original result:', error);
+      }
+    }
+    return null;
+  }
+
+  /**
    * Calculate dynamic truncation limit based on model context length
    */
   private calculateTruncationLimit(modelContextLength?: number): number {
@@ -1076,22 +1263,29 @@ ${
     }
 
     // Reserve space for:
-    // - System prompt (~1000 tokens)
+    // - System prompt (~2000 tokens)
     // - User prompt/question (~200 tokens)
     // - GraphQL query (~500 tokens)
-    // - LLM response (~2000 tokens from MAX_TOKENS)
+    // - LLM response, thinking included (MAX_TOKENS)
     // - Safety buffer (20%)
     const reservedTokens = 2000 + 200 + 500 + this.MAX_TOKENS;
     const safetyBuffer = 0.2; // 20% buffer
     const availableTokens = modelContextLength - reservedTokens;
     const tokensForResults = availableTokens * (1 - safetyBuffer);
 
-    // 3 characters per token, not 4. The 4:1 rule of thumb is for prose; this
-    // budget is spent on JSON, which is dense in quotes, braces and punctuation
-    // and tokenizes worse. Overestimating here means the request is rejected
-    // outright by the server rather than merely truncated, so the error is
-    // one-sided and the estimate should be too.
-    const maxChars = Math.max(1000, Math.floor(tokensForResults * 3));
+    // 2 characters per token. The 4:1 rule of thumb is for prose; this budget
+    // is spent on JSON, which is dense in quotes, braces, ids and timestamps and
+    // tokenizes far worse. 3:1 was used here until a December callbacks
+    // question measured it: 53,126 characters of results became a 38,584-token
+    // request (about 1.9 characters per token once the rest of the prompt is
+    // subtracted) against a 32,768-token context, and the server rejected it
+    // three times. Overestimating means the request is rejected outright rather
+    // than merely truncated, so the error is one-sided and the estimate should
+    // be too. processQuery also retries with half the data if it still overflows.
+    const maxChars = Math.max(
+      1000,
+      Math.floor(tokensForResults * this.CHARS_PER_TOKEN),
+    );
 
     console.log(
       `Dynamic truncation: context=${modelContextLength}, available=${tokensForResults} tokens, maxChars=${maxChars}`,
@@ -1413,8 +1607,26 @@ ${
         );
       }
 
-      allData.push(result.data);
-      priorSteps.push({ query, data: result.data });
+      // A name the user typed that matched nobody is retried by last name,
+      // then by a prefix of it, before the model ever sees the empty result.
+      // Both models tested failed "Dan Griffith" (stored "Daniel Griffith");
+      // the evaluator then either gave up or asked the user to check the
+      // spelling, which ran as a query that fetched every user.
+      let stepQuery = query;
+      let stepData = result.data;
+      let stepNote: string | undefined;
+      const relaxed = await this.relaxUnmatchedNames(query, variables, result.data);
+      if (relaxed) {
+        stepQuery = relaxed.query;
+        stepData = relaxed.data;
+        stepNote = relaxed.note;
+        allQueries[allQueries.length - 1] = stepQuery;
+        executedQueries.add(stepQuery.replace(/\s+/g, ' ').trim());
+        console.log(`↪ ${relaxed.note}`);
+      }
+
+      allData.push(stepData);
+      priorSteps.push({ query: stepQuery, data: stepData, note: stepNote });
 
       // Step 2b: The model said this query only fetched something it needed
       // before it could answer. Loop immediately with the result in context and
@@ -1455,13 +1667,10 @@ You have already fetched a value you needed before you could answer${
       // Calculate dynamic truncation limit based on model context
       const truncationLimit = this.calculateTruncationLimit(modelContextLength);
 
-      // Always truncate before sending to LLM with dynamic limit
-      const dataToExplain = this.truncateResults(combinedData, truncationLimit);
-
-      finalExplanation = await this.explainResults(
+      finalExplanation = await this.explainWithinContext(
         question, // Use original question
         allQueries.join('\n---\n'),
-        dataToExplain,
+        combinedData,
         model,
         truncationLimit,
       );
@@ -1475,11 +1684,54 @@ You have already fetched a value you needed before you could answer${
           model,
         );
 
+        // Models still put questions for the user into suggested_followup
+        // despite the ask_user field. Recognise the obvious ones so they are
+        // shown to the user, not executed.
+        const askUser =
+          evaluation.askUser ||
+          (evaluation.suggestedFollowup &&
+          isQuestionForUser(evaluation.suggestedFollowup)
+            ? evaluation.suggestedFollowup
+            : undefined);
+
+        if (
+          !evaluation.isComplete &&
+          evaluation.score < this.MIN_SCORE_THRESHOLD &&
+          askUser
+        ) {
+          console.log('? Stopping to ask the user instead of querying again.');
+          return {
+            query: allQueries.join('\n---\n'),
+            variables,
+            reasoning,
+            data: combinedData,
+            explanation: `${finalExplanation}\n\n---\n\n**To answer this fully I need one thing from you:** ${askUser}`,
+            iterations: totalSteps,
+            evaluationScore: evaluation.score,
+          };
+        }
+
+        // "Verify the data" is not missing information: the data came from the
+        // database. Observed with Gemma: a correct first answer scored 1/10
+        // with "can you verify the data for James", then three more passes
+        // that ended in the same answer.
+        const onlyWantsVerification =
+          !evaluation.isComplete &&
+          !!evaluation.suggestedFollowup &&
+          isVerificationRequest(evaluation.suggestedFollowup) &&
+          !isEmptyResult(stepData);
+
         // If complete or score is good enough, stop
         if (
           evaluation.isComplete ||
-          evaluation.score >= this.MIN_SCORE_THRESHOLD
+          evaluation.score >= this.MIN_SCORE_THRESHOLD ||
+          onlyWantsVerification
         ) {
+          if (onlyWantsVerification) {
+            console.log(
+              `✓ Evaluator only asked to verify data already fetched ("${evaluation.suggestedFollowup}"); keeping the answer.`,
+            );
+          }
           console.log(`✓ Answer is complete (score: ${evaluation.score}/10)`);
           return {
             query: allQueries.join('\n---\n'),
@@ -1539,6 +1791,150 @@ You have already fetched a value you needed before you could answer${
       iterations: totalSteps,
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers. Exported for the tests; nothing here talks to the model or the
+// database.
+// ---------------------------------------------------------------------------
+
+/** True for `contains: ""` (or equals/startsWith), which matches every row. */
+export function hasEmptyStringFilter(query: string): boolean {
+  return /\b(?:contains|equals|startsWith|endsWith)\s*:\s*""/.test(query);
+}
+
+// `name: { contains: "..."` - the shape the prompt teaches for name lookups.
+const NAME_CONTAINS = /(\bname\s*:\s*\{\s*contains\s*:\s*)"([^"]*)"/g;
+
+/** The strings a query searches `name` for, in order, without duplicates. */
+export function nameLiterals(query: string): string[] {
+  const out: string[] = [];
+  for (const m of query.matchAll(NAME_CONTAINS)) {
+    const literal = m[2].trim();
+    if (literal && !out.includes(literal)) out.push(literal);
+  }
+  return out;
+}
+
+/** Every string value under a `name` key, anywhere in a result. */
+export function collectNames(data: any): string[] {
+  const out: string[] = [];
+  const walk = (value: any) => {
+    if (Array.isArray(value)) {
+      value.forEach(walk);
+    } else if (value && typeof value === 'object') {
+      for (const [key, inner] of Object.entries(value)) {
+        if (key === 'name' && typeof inner === 'string') out.push(inner);
+        else walk(inner);
+      }
+    }
+  };
+  walk(data);
+  return out;
+}
+
+/**
+ * True when nothing came back: every top-level field is null or an empty list.
+ * `{ users: [] }` and `{ a: [], b: null }` are empty; `{ count: 0 }` is not -
+ * zero is an answer.
+ */
+export function isEmptyResult(data: any): boolean {
+  if (data === null || data === undefined) return true;
+  if (Array.isArray(data)) return data.length === 0;
+  if (typeof data !== 'object') return false;
+  const values = Object.values(data);
+  if (values.length === 0) return true;
+  return values.every(
+    (v) => v === null || v === undefined || (Array.isArray(v) && v.length === 0),
+  );
+}
+
+/**
+ * Name literals in the query that nobody in the result matches. When the
+ * result carries names, a literal is unmatched if no returned name contains
+ * it. When it carries none (the query did not select name), only a completely
+ * empty result counts as unmatched - otherwise rows came back and the filter
+ * evidently worked.
+ */
+export function unmatchedNameLiterals(query: string, data: any): string[] {
+  const literals = nameLiterals(query);
+  if (literals.length === 0) return [];
+  const names = collectNames(data).map((n) => n.toLowerCase());
+  if (names.length === 0) return isEmptyResult(data) ? literals : [];
+  return literals.filter(
+    (literal) => !names.some((n) => n.includes(literal.toLowerCase())),
+  );
+}
+
+/**
+ * A looser version of a typed name. Level 1: the last word, when there is more
+ * than one ("Dan Griffith" -> "Griffith"). Level 2: a prefix of the last word,
+ * for misspellings, only for words long enough that the prefix still means
+ * something ("Chitamber" -> "Chitam"). Null when there is nothing looser.
+ */
+export function relaxNameLiteral(literal: string, level: 1 | 2): string | null {
+  const words = literal
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.replace(/['’]s$/i, '').replace(/[^\p{L}\p{N}'’-]/gu, ''))
+    .filter(Boolean);
+  if (words.length === 0) return null;
+  const last = words[words.length - 1];
+
+  if (level === 1) {
+    return words.length > 1 ? last : null;
+  }
+  if (last.length < 6) return null;
+  return last.slice(0, Math.max(4, last.length - 3));
+}
+
+/** Swap the given name literals in `name: { contains: "..."` filters. */
+export function rewriteNameLiterals(
+  query: string,
+  replacements: Map<string, string>,
+): string {
+  return query.replace(NAME_CONTAINS, (whole, prefix: string, literal: string) => {
+    const replacement = replacements.get(literal.trim());
+    return replacement ? `${prefix}"${replacement}"` : whole;
+  });
+}
+
+/** The server's "prompt is bigger than the loaded context" error, any wording. */
+export function isContextOverflowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    message.includes('exceed_context_size_error') ||
+    /exceeds the available context size/i.test(message) ||
+    /n_keep\s*:\s*\d+\s*>=\s*n_ctx/i.test(message)
+  );
+}
+
+/**
+ * A follow-up that is really a question for the person asking: "Could you
+ * please check if the names are spelled correctly", "did you mean ...".
+ * Running one as a query is how every user in the school got fetched.
+ */
+export function isQuestionForUser(followup: string): boolean {
+  return (
+    /^\s*(?:could|can|would|will)\s+you\s+(?:please\s+)?(?:check|confirm|clarify|specify|tell\s+me|let\s+me\s+know)\b/i.test(
+      followup,
+    ) ||
+    /\bspelled\s+correctly\b/i.test(followup) ||
+    /\bdid\s+you\s+mean\b/i.test(followup)
+  );
+}
+
+/**
+ * A follow-up that only asks to re-check data already fetched: "can you verify
+ * the data for James", "provide the full list ... to verify who has the most".
+ * Not missing information - the data came straight from the database.
+ */
+export function isVerificationRequest(followup: string): boolean {
+  return (
+    /^\s*(?:(?:could|can|would)\s+you\s+(?:please\s+)?)?(?:verify|double[-\s]?check|re-?check|re-?confirm)\b/i.test(
+      followup,
+    ) || /\bto\s+(?:verify|double[-\s]?check|confirm)\b/i.test(followup)
+  );
 }
 
 // No singleton: each request builds its own instance around the caller's

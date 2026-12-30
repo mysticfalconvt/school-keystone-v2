@@ -360,10 +360,12 @@ describe('sizing results against the context window', () => {
     // prompt and the reply, not just for itself.
     const ctx = 47952; // what gpt-oss-120b is actually loaded with
     const chars = limit(ctx);
-    // Worst-case tokenisation of dense JSON is about 3 characters per token.
-    const worstCaseTokens = chars / 3;
+    // Measured worst case for result JSON is about 1.9 characters per token
+    // (53,126 chars became ~28k tokens on gemma-4). 3 was assumed here before
+    // that, and the request overflowed.
+    const worstCaseTokens = chars / 1.9;
     assert.ok(
-      worstCaseTokens + 4700 < ctx,
+      worstCaseTokens + 2700 + priv.MAX_TOKENS < ctx,
       `${chars} chars could be ${worstCaseTokens} tokens, which does not fit in ${ctx}`,
     );
   });

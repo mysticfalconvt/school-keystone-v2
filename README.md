@@ -31,7 +31,7 @@ runtime are:
 | `AUTH_HEADER_SECRET` | yes | Accepted `Authorization` value for service-to-service calls (`access.ts`). |
 | `GOOGLE_OAUTH_CLIENT_ID` | for Google sign-in | Must match the dashboard's `NEXT_PUBLIC_GOOGLE_CLIENT_ID`. |
 | `LM_STUDIO_ENDPOINT` | for Communicator | OpenAI-compatible base URL of the LM Studio server, e.g. `http://10.0.0.156:1234/v1`. Required — there is no fallback, and this host must be able to reach it. |
-| `COMMUNICATOR_MODEL` | no | Model used for every Communicator request. Blank or unset falls back to `openai/gpt-oss-120b`. Users do not choose a model; the resolved value is recorded on each chat. |
+| `COMMUNICATOR_MODEL` | no | Model used for every Communicator request. Blank or unset falls back to `mistralai/mistral-5-nano-preview`. Users do not choose a model; the resolved value is recorded on each chat. Reasoning models work: response budgets in `lib/communicator/queryGenerator.ts` leave room for thinking, and a reply cut off before it produced anything is retried once at double the budget. |
 | `ALLOW_IMPERSONATION` | no | Enables the `impersonateUser` mutation. Development only. |
 | `BUGSINK_DSN_DEVELOPMENT` / `BUGSINK_DSN_PRODUCTION` | no | Environment-specific error reporting projects (`lib/bugsink.ts`). |
 | `BUGSINK_DSN` | no | Fallback DSN when an environment-specific Bugsink DSN is not set. |
