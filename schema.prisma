@@ -339,6 +339,7 @@ model CommunicatorChat {
   userRating      Int?      @default(0)
   userComment     String    @default("")
   rawData         Json?
+  diagnostics     Json?
   createdAt       DateTime? @default(now())
 
   @@index([userId])

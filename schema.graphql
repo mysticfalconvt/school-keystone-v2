@@ -1598,6 +1598,7 @@ type CommunicatorChat {
   userRating: Int
   userComment: String
   rawData: JSON
+  diagnostics: JSON
   createdAt: DateTime
 }
 
@@ -1652,6 +1653,7 @@ input CommunicatorChatUpdateInput {
   userRating: Int
   userComment: String
   rawData: JSON
+  diagnostics: JSON
   createdAt: DateTime
 }
 
@@ -1673,6 +1675,7 @@ input CommunicatorChatCreateInput {
   userRating: Int
   userComment: String
   rawData: JSON
+  diagnostics: JSON
   createdAt: DateTime
 }
 

@@ -1,5 +1,7 @@
 // LM Studio client. Moved here from ../SchoolDashboard/lib/communicator so the
 // backend owns the model calls directly.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import type {
   ChatCompletionRequest,
   ChatCompletionResponse,
@@ -31,7 +33,39 @@ function requireEndpoint(): string {
 // get a confusing failure. It is configuration now, not a user decision.
 // The resolved value is still recorded on each CommunicatorChat, so the history
 // shows which model produced any given answer.
-const DEFAULT_COMMUNICATOR_MODEL = 'openai/gpt-oss-120b';
+// Matches what the LLM box loads as its main model since 2026-12-30. Production
+// sets COMMUNICATOR_MODEL explicitly, so this only matters when it is unset.
+const DEFAULT_COMMUNICATOR_MODEL = 'mistralai/mistral-5-nano-preview';
+
+/** One model request, as recorded on the chat's diagnostics. */
+export interface LlmCallRecord {
+  step: string;
+  ms: number;
+  maxTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  finishReason?: string;
+  error?: string;
+}
+
+// Per-request call log. The client is a process-wide singleton serving
+// concurrent questions, so the log cannot live on it; AsyncLocalStorage keeps
+// each question's calls with that question.
+const callLog = new AsyncLocalStorage<{ calls: LlmCallRecord[]; step: string }>();
+
+/** Run fn with every model request it makes appended to calls. */
+export function recordLlmCalls<T>(
+  calls: LlmCallRecord[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  return callLog.run({ calls, step: 'other' }, fn);
+}
+
+/** Label the model requests fn makes. No-op outside recordLlmCalls. */
+export function inLlmStep<T>(step: string, fn: () => Promise<T>): Promise<T> {
+  const store = callLog.getStore();
+  return store ? callLog.run({ calls: store.calls, step }, fn) : fn();
+}
 
 export function getCommunicatorModel(): string {
   const configured = process.env.COMMUNICATOR_MODEL?.trim();
@@ -136,6 +170,35 @@ export class LMStudioClient {
   async chatCompletion(
     request: ChatCompletionRequest,
   ): Promise<ChatCompletionResponse> {
+    const log = callLog.getStore();
+    if (!log) return this.sendChatCompletion(request);
+
+    const started = Date.now();
+    try {
+      const response = await this.sendChatCompletion(request);
+      log.calls.push({
+        step: log.step,
+        ms: Date.now() - started,
+        maxTokens: request.max_tokens,
+        promptTokens: response.usage?.prompt_tokens,
+        completionTokens: response.usage?.completion_tokens,
+        finishReason: response.choices?.[0]?.finish_reason,
+      });
+      return response;
+    } catch (error) {
+      log.calls.push({
+        step: log.step,
+        ms: Date.now() - started,
+        maxTokens: request.max_tokens,
+        error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      });
+      throw error;
+    }
+  }
+
+  private async sendChatCompletion(
+    request: ChatCompletionRequest,
+  ): Promise<ChatCompletionResponse> {
     const response = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -172,7 +235,7 @@ export class LMStudioClient {
 
     messages.push({ role: 'user' as const, content: prompt });
 
-    const response = await this.chatCompletion({
+    const response = await this.chatCompletionWithBudgetRetry({
       model,
       messages,
       temperature,
@@ -188,8 +251,61 @@ export class LMStudioClient {
   async chatCompletionWithTools(
     request: ChatCompletionRequest,
   ): Promise<ChatCompletionResponse> {
-    return this.chatCompletion(request);
+    return this.chatCompletionWithBudgetRetry(request);
   }
+
+  /**
+   * One retry, with double the max_tokens, when the reply was cut off by the
+   * token limit before it produced anything usable.
+   *
+   * Reasoning models spend max_tokens on thinking before they write the answer
+   * or the tool call, and the server counts both against the same limit. With
+   * mistral-5-nano a query-generation step spent 998 of its 1000 tokens
+   * thinking and stopped with finish_reason "length" and no tool call. The
+   * caller saw "the model replied without calling the tool" and retried with
+   * the same budget, which failed the same way. The model was not refusing; it
+   * ran out of room.
+   *
+   * Only a reply that is both cut off AND empty is retried. A cut-off reply
+   * with content (a long explanation) is still an answer.
+   */
+  async chatCompletionWithBudgetRetry(
+    request: ChatCompletionRequest,
+  ): Promise<ChatCompletionResponse> {
+    const response = await this.chatCompletion(request);
+    if (!request.max_tokens || !isEmptyBecauseOfLength(response, request)) {
+      return response;
+    }
+
+    const doubled = Math.min(request.max_tokens * 2, MAX_RETRY_TOKENS);
+    if (doubled <= request.max_tokens) return response;
+
+    console.warn(
+      `⚠️ Reply hit max_tokens (${request.max_tokens}) before finishing, most likely spent thinking. Retrying once with ${doubled}.`,
+    );
+    return this.chatCompletion({ ...request, max_tokens: doubled });
+  }
+}
+
+// Ceiling for the doubled retry. High enough for a reasoning model's thinking
+// plus a tool call; low enough that the retry still fits a 32k context next to
+// a ~10k-token schema prompt.
+const MAX_RETRY_TOKENS = 16000;
+
+/**
+ * True when the server stopped at max_tokens and the reply has nothing the
+ * caller can use: no tool call when tools were offered, no text otherwise.
+ */
+export function isEmptyBecauseOfLength(
+  response: ChatCompletionResponse,
+  request: ChatCompletionRequest,
+): boolean {
+  const choice = response.choices?.[0];
+  if (!choice || choice.finish_reason !== 'length') return false;
+  if (request.tools && request.tools.length > 0) {
+    return !choice.message?.tool_calls || choice.message.tool_calls.length === 0;
+  }
+  return !choice.message?.content || choice.message.content.trim() === '';
 }
 
 // Export singleton instance
