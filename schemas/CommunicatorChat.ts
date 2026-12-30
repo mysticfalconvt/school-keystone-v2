@@ -157,6 +157,21 @@ export const CommunicatorChat = list({
         update: () => false,
       },
     }),
+    // Per-step timings, token usage and which shortcuts the pipeline took
+    // (QueryDiagnostics in lib/communicator/queryGenerator.ts). No result data,
+    // but it can name the person a question was about, so it is managers-only
+    // like rawData.
+    diagnostics: json({
+      ui: {
+        createView: { fieldMode: 'hidden' },
+        itemView: { fieldMode: 'read' },
+      },
+      access: {
+        read: canManageCommunicatorChats,
+        create: () => false,
+        update: () => false,
+      },
+    }),
     createdAt: timestamp({
       defaultValue: { kind: 'now' },
       isIndexed: true,

@@ -117,6 +117,15 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f sql/2026-11-22-remove-passwords-2-after-deploy.sql
 ```
 
+Communicator chats record per-step timings and token usage in a new nullable
+`diagnostics` column. Apply this before deploying the code that writes it; until
+then, saving a chat fails. It is additive and safe to re-run:
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f sql/2026-12-30-communicator-chat-diagnostics.sql
+```
+
 To see what the database still differs by, without changing anything:
 
 ```bash

@@ -85,6 +85,7 @@ export const queryCommunicator = (base: any) =>
           evaluationScore: result.evaluationScore || null,
           status: 'succeeded',
           rawData: result.data ?? null,
+          diagnostics: result.diagnostics ?? null,
         });
 
         // Success and failure return the same key set so the client sees one
@@ -125,6 +126,8 @@ export const queryCommunicator = (base: any) =>
             status: 'failed',
             errorMessage,
             rawData: { error: errorMessage },
+            diagnostics:
+              (error as { diagnostics?: unknown } | null)?.diagnostics ?? null,
           });
           chatId = failedChat?.id ?? null;
         } catch (dbError) {

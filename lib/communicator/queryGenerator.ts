@@ -10,7 +10,7 @@
 // executor closes over a single request's context and cannot be shared.
 import type { Tool } from './types';
 import type { CallerScopedGraphQL } from './graphqlExecutor';
-import { lmStudio } from './lmStudio';
+import { inLlmStep, lmStudio, recordLlmCalls, type LlmCallRecord } from './lmStudio';
 
 // Tool for evaluating query response quality
 const EVALUATE_RESPONSE_TOOL: Tool = {
@@ -133,6 +133,34 @@ export interface PriorStep {
   note?: string;
 }
 
+/**
+ * What an answer cost and which shortcuts it took, saved on the chat
+ * (CommunicatorChat.diagnostics) so slow or odd answers can be looked into
+ * without reproducing them.
+ */
+export interface QueryDiagnostics {
+  totalMs: number;
+  contextLength?: number;
+  /** Per generation step: whole schema, or the types identify picked. */
+  schemaModes: Array<'full' | 'identified'>;
+  /** Why evaluation was skipped, when it was. */
+  evaluationSkipped?: string;
+  /** Names that were searched more loosely than typed. */
+  relaxedNames: string[];
+  llmCalls: LlmCallRecord[];
+  graphqlCalls: Array<{ ms: number; ok: boolean }>;
+}
+
+export interface ProcessQueryResult {
+  query: string;
+  variables?: Record<string, any>;
+  reasoning: string;
+  data: any;
+  explanation: string;
+  iterations?: number;
+  evaluationScore?: number;
+}
+
 export class QueryGeneratorService {
   // GraphQL access scoped to the requesting user. Supplied per request.
   constructor(private readonly graphql: CallerScopedGraphQL) {}
@@ -166,6 +194,17 @@ export class QueryGeneratorService {
   // Prior results go into the generation prompt alongside the schema, so they
   // get a much tighter budget than the explanation step's.
   private readonly MAX_PRIOR_STEP_CHARS = 1500;
+  // Share of the context the whole-schema generation prompt may take, with the
+  // response budget reserved on top. The rest is margin for the estimate.
+  private readonly FULL_SCHEMA_CONTEXT_SHARE = 0.9;
+  // Characters per token for the generation prompt: schema SDL and prose,
+  // which tokenize far better than result JSON. Measured on mistral-5-nano
+  // (2026-12-30): a 43,159-character prompt was 11,764 tokens, ~3.7 per token.
+  // 3 keeps a margin.
+  private readonly PROMPT_CHARS_PER_TOKEN = 3;
+  // Lower than the old 0.7: this step reports numbers and names out of the
+  // results, and a creative rewording is the last thing it needs.
+  private readonly EXPLAIN_TEMPERATURE = 0.3;
 
   /**
    * Truncate large JSON results to fit within token limits
@@ -369,17 +408,19 @@ User Question: "${question}"
 
 Use the identify_schema_types tool to specify which types are needed.`;
 
-    const response = await lmStudio.chatCompletionWithTools({
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      tools: [IDENTIFY_TYPES_TOOL],
-      tool_choice: 'required',
-      temperature: 0.2,
-      max_tokens: this.TOOL_STEP_MAX_TOKENS,
-    });
+    const response = await inLlmStep('identify', () =>
+      lmStudio.chatCompletionWithTools({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        tools: [IDENTIFY_TYPES_TOOL],
+        tool_choice: 'required',
+        temperature: 0.2,
+        max_tokens: this.TOOL_STEP_MAX_TOKENS,
+      }),
+    );
 
     const choice = response.choices[0];
     if (
@@ -456,24 +497,19 @@ CRITICAL - how to use the steps above:
     userId?: string,
     userName?: string,
     priorSteps: PriorStep[] = [],
+    // The context the model is served with. When the whole schema fits, it is
+    // sent as is and the identify step is skipped; unknown means identify.
+    modelContextLength?: number,
   ): Promise<{
     query: string;
     variables?: Record<string, any>;
     reasoning: string;
     needsFollowup: boolean;
     followupReason?: string;
+    schemaMode?: 'full' | 'identified';
   }> {
-    // Step 1: Identify relevant types
-    const { types } = await this.identifyRelevantTypes(question, model);
-
-    // Step 2: Get full schema and extract only relevant types
     const fullSchema = await this.graphql.getSchema();
-    const relevantSchema = this.extractTypes(fullSchema, types);
 
-    console.log('Relevant schema length:', relevantSchema.length, 'characters');
-    console.log('Relevant schema:\n', relevantSchema);
-
-    // Step 3: Generate query with focused schema
     const now = new Date();
     const currentDate = now.toISOString().split('T')[0]; // YYYY-MM-DD
     const currentDateTime = now.toISOString();
@@ -503,7 +539,7 @@ Example queries for teachers:
 `
         : '';
 
-    const systemPrompt = `You are a GraphQL query generator for a KeystoneJS GraphQL API. Given a user's natural language question and a GraphQL schema, your job is to generate a valid GraphQL query that will fetch the data needed to answer the question.
+    const promptHead = `You are a GraphQL query generator for a KeystoneJS GraphQL API. Given a user's natural language question and a GraphQL schema, your job is to generate a valid GraphQL query that will fetch the data needed to answer the question.
 
 CURRENT DATE/TIME:
 - Today's Date: ${currentDate}
@@ -720,9 +756,7 @@ query { students: users(where: { isStudent: { equals: true } }) { id name } staf
 query { user(where: { id: "123" }) { id name } }
 query { users(where: { name: { contains: "Smith", mode: insensitive }, isStaff: { equals: true } }) { id name } }
 
-${this.renderPriorSteps(priorSteps)}
-GraphQL Schema:
-${relevantSchema}`;
+${this.renderPriorSteps(priorSteps)}`;
 
     const userPrompt = `Generate a GraphQL query to answer this question: "${question}"
 
@@ -733,6 +767,22 @@ database - a date, an id, a name you have not been given - then generate the
 query that fetches THAT value and set needs_followup to true. You will be given
 the result and asked to continue. Do not guess the value, and do not try to do
 both in one query.`;
+
+    const { schema: schemaText, mode: schemaMode } = await this.schemaForGeneration(
+      question,
+      model,
+      fullSchema,
+      promptHead.length + userPrompt.length,
+      modelContextLength,
+    );
+    console.log(`Schema for generation (${schemaMode}): ${schemaText.length} characters`);
+    // Schema first. It is the same text on every request in full mode, while
+    // the rest carries the time and this question's steps, so leading with it
+    // gives the server a shared prefix it can reuse from its prompt cache.
+    const systemPrompt = `GraphQL Schema (the complete set of types and fields you may query):
+${schemaText}
+
+${promptHead}`;
 
     // Smaller local models regularly botch the tool call — no tool_calls at all,
     // malformed JSON arguments, or arguments that omit/nest the "query" field.
@@ -748,17 +798,19 @@ both in one query.`;
 Your previous attempt failed: ${lastFailure}
 Call the generate_graphql_query tool with a "query" argument whose value is the complete GraphQL query as a single string.`;
 
-      const response = await lmStudio.chatCompletionWithTools({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: attemptPrompt },
-        ],
-        tools: [GRAPHQL_TOOL],
-        tool_choice: 'required',
-        temperature: 0.2,
-        max_tokens: this.QUERY_MAX_TOKENS,
-      });
+      const response = await inLlmStep('generate', () =>
+        lmStudio.chatCompletionWithTools({
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: attemptPrompt },
+          ],
+          tools: [GRAPHQL_TOOL],
+          tool_choice: 'required',
+          temperature: 0.2,
+          max_tokens: this.QUERY_MAX_TOKENS,
+        }),
+      );
 
       const toolCall = response.choices[0]?.message?.tool_calls?.[0];
       if (!toolCall) {
@@ -808,11 +860,55 @@ Call the generate_graphql_query tool with a "query" argument whose value is the 
         reasoning: queryArgs.reasoning || 'No reasoning provided',
         needsFollowup: queryArgs.needsFollowup === true,
         followupReason: queryArgs.followupReason,
+        schemaMode,
       };
     }
 
     throw new Error(
       `The model "${model}" did not return a usable GraphQL query after ${this.MAX_TOOL_ATTEMPTS} attempts: ${lastFailure}`,
+    );
+  }
+
+  /**
+   * The schema to put in the generation prompt: all of it when it fits the
+   * model's context, otherwise only the types an extra identify step picks.
+   *
+   * Picking types is a model call that can miss: leave out a type and the
+   * query cannot be written, and the model then guesses field names. The whole
+   * approved schema is ~26k characters and the whole prompt ~12k tokens, which
+   * both the 64k main model and a 32k one hold, so identify is now only the
+   * fallback for small contexts or an unknown one. Measured on the same two
+   * questions, the full-schema queries were identical or equivalent and each
+   * saved the 10-12s identify call.
+   */
+  private async schemaForGeneration(
+    question: string,
+    model: string,
+    fullSchema: string,
+    otherPromptChars: number,
+    modelContextLength?: number,
+  ): Promise<{ schema: string; mode: 'full' | 'identified' }> {
+    const whole = withoutMutationType(fullSchema);
+    if (
+      modelContextLength &&
+      this.fitsContext(whole.length + otherPromptChars, modelContextLength)
+    ) {
+      return { schema: whole, mode: 'full' };
+    }
+    const { types } = await this.identifyRelevantTypes(question, model);
+    return { schema: this.extractTypes(fullSchema, types), mode: 'identified' };
+  }
+
+  /**
+   * Whether a prompt of this many characters fits the context alongside the
+   * query step's response budget, at its doubled retry size.
+   */
+  private fitsContext(promptChars: number, modelContextLength: number): boolean {
+    const promptTokens = Math.ceil(promptChars / this.PROMPT_CHARS_PER_TOKEN);
+    const responseTokens = this.QUERY_MAX_TOKENS * 2;
+    return (
+      promptTokens + responseTokens <=
+      modelContextLength * this.FULL_SCHEMA_CONTEXT_SHARE
     );
   }
 
@@ -925,6 +1021,10 @@ Call the generate_graphql_query tool with a "query" argument whose value is the 
     // data that had already been sized correctly, so the dynamic limit never
     // took effect and every result was cut to 4000 chars regardless of model.
     maxChars: number = this.MAX_RESULT_CHARS,
+    // How the data was fetched, where that changes how to read it - a name
+    // that was searched more loosely than it was typed. Without this the
+    // explanation presented "Daniel Griffith" as an exact match for "Dan".
+    notes: string[] = [],
   ): Promise<string> {
     // Check if already truncated, if not truncate
     const alreadyTruncated = results._truncated === true;
@@ -1006,15 +1106,24 @@ Query Results${wasTruncated ? ' (truncated for brevity)' : ''}:
 \`\`\`json
 ${JSON.stringify(truncatedResults, null, 2)}
 \`\`\`
-
+${
+  notes.length > 0
+    ? `
+How this data was fetched (tell the reader where it matters):
+${notes.map((n) => `- ${n}`).join('\n')}
+`
+    : ''
+}
 Please explain what this data tells us in answer to the user's question. Format your response in Markdown with appropriate headers, lists, and formatting for readability.`;
 
-    const explanation = await lmStudio.complete(
-      model,
-      userPrompt,
-      systemPrompt,
-      0.7,
-      this.MAX_TOKENS, // Add max_tokens parameter
+    const explanation = await inLlmStep('explain', () =>
+      lmStudio.complete(
+        model,
+        userPrompt,
+        systemPrompt,
+        this.EXPLAIN_TEMPERATURE,
+        this.MAX_TOKENS,
+      ),
     );
 
     return explanation.trim();
@@ -1089,17 +1198,19 @@ ${
     : ''
 }`;
 
-    const response = await lmStudio.chatCompletionWithTools({
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      tools: [EVALUATE_RESPONSE_TOOL],
-      tool_choice: 'required',
-      temperature: 0.3,
-      max_tokens: this.TOOL_STEP_MAX_TOKENS,
-    });
+    const response = await inLlmStep('evaluate', () =>
+      lmStudio.chatCompletionWithTools({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        tools: [EVALUATE_RESPONSE_TOOL],
+        tool_choice: 'required',
+        temperature: 0.3,
+        max_tokens: this.TOOL_STEP_MAX_TOKENS,
+      }),
+    );
 
     const choice = response.choices[0];
     if (
@@ -1182,12 +1293,21 @@ ${
     combinedData: any,
     model: string,
     truncationLimit: number,
+    notes: string[] = [],
   ): Promise<string> {
     let limit = truncationLimit;
     for (let attempt = 0; ; attempt++) {
       const dataToExplain = this.truncateResults(combinedData, limit);
+      this.lastExplainLimit = limit;
       try {
-        return await this.explainResults(question, queries, dataToExplain, model, limit);
+        return await this.explainResults(
+          question,
+          queries,
+          dataToExplain,
+          model,
+          limit,
+          notes,
+        );
       } catch (error) {
         if (!isContextOverflowError(error) || attempt >= this.MAX_CONTEXT_RETRIES) {
           throw error;
@@ -1213,7 +1333,7 @@ ${
     query: string,
     variables: Record<string, any> | undefined,
     data: any,
-  ): Promise<{ query: string; data: any; note: string } | null> {
+  ): Promise<{ query: string; data: any; note: string; described: string } | null> {
     const unmatched = unmatchedNameLiterals(query, data);
     if (unmatched.length === 0) return null;
 
@@ -1229,7 +1349,7 @@ ${
       if (relaxedQuery === query) continue;
 
       try {
-        const result = await this.graphql.query({ query: relaxedQuery, variables });
+        const result = await this.runGraphql({ query: relaxedQuery, variables });
         if (result.errors?.length || !result.data) continue;
 
         const names = collectNames(result.data).map((n) => n.toLowerCase());
@@ -1244,6 +1364,7 @@ ${
         return {
           query: relaxedQuery,
           data: result.data,
+          described,
           note: `no exact match for the name as typed, so it was searched more loosely (${described}). Pick the person who matches the question, and say which record was used`,
         };
       } catch (error) {
@@ -1369,7 +1490,7 @@ ${
       'query { pbisCollectionDates(orderBy: { collectionDate: desc }, take: 2) { id collectionDate } }';
 
     try {
-      const result = await this.graphql.query({ query });
+      const result = await this.runGraphql({ query });
       if (result.errors?.length || !result.data) {
         console.warn(
           'Collection date prefetch failed, continuing without it:',
@@ -1399,15 +1520,65 @@ ${
     model: string,
     userId?: string,
     userName?: string,
-  ): Promise<{
+  ): Promise<ProcessQueryResult & { diagnostics: QueryDiagnostics }> {
+    const started = Date.now();
+    const diagnostics: QueryDiagnostics = {
+      totalMs: 0,
+      schemaModes: [],
+      relaxedNames: [],
+      llmCalls: [],
+      graphqlCalls: [],
+    };
+    this.diagnostics = diagnostics;
+    try {
+      const result = await recordLlmCalls(diagnostics.llmCalls, () =>
+        this.runQuery(question, model, diagnostics, userId, userName),
+      );
+      diagnostics.totalMs = Date.now() - started;
+      return { ...result, diagnostics };
+    } catch (error) {
+      // Failures are where the timings matter most; the mutation saves them
+      // with the failed chat.
+      diagnostics.totalMs = Date.now() - started;
+      if (error && typeof error === 'object') {
+        (error as { diagnostics?: QueryDiagnostics }).diagnostics = diagnostics;
+      }
+      throw error;
+    } finally {
+      this.diagnostics = undefined;
+    }
+  }
+
+  // The result-character limit the last explanation was actually given, which
+  // is lower than the one asked for when explainWithinContext had to halve it.
+  private lastExplainLimit = 0;
+
+  // The question currently being answered, for runGraphql. One service is
+  // created per request (createQueryGenerator), so this is never shared.
+  private diagnostics?: QueryDiagnostics;
+
+  private async runGraphql(request: {
     query: string;
     variables?: Record<string, any>;
-    reasoning: string;
-    data: any;
-    explanation: string;
-    iterations?: number;
-    evaluationScore?: number;
-  }> {
+  }) {
+    const started = Date.now();
+    let ok = false;
+    try {
+      const result = await this.graphql.query(request);
+      ok = !result.errors?.length;
+      return result;
+    } finally {
+      this.diagnostics?.graphqlCalls.push({ ms: Date.now() - started, ok });
+    }
+  }
+
+  private async runQuery(
+    question: string,
+    model: string,
+    diagnostics: QueryDiagnostics,
+    userId?: string,
+    userName?: string,
+  ): Promise<ProcessQueryResult> {
     // Get model context length for dynamic truncation
     let modelContextLength: number | undefined;
     try {
@@ -1429,6 +1600,7 @@ ${
     } catch (error) {
       console.warn('Could not fetch model context length:', error);
     }
+    diagnostics.contextLength = modelContextLength;
 
     // Nothing to look up: answer directly rather than spending four model
     // calls discovering that a greeting has no data behind it.
@@ -1453,6 +1625,8 @@ ${
     // Normalised text of every query already executed, so a refinement that
     // circles back to one can be spotted before it costs anything.
     const executedQueries = new Set<string>();
+    // Notes the explanation needs about how data was fetched (loosened names).
+    const fetchNotes: string[] = [];
     let finalExplanation = '';
     let iteration = 0;
     let lookupHops = 0;
@@ -1476,6 +1650,7 @@ ${
         reasoning: string;
         needsFollowup: boolean;
         followupReason?: string;
+        schemaMode?: 'full' | 'identified';
       };
       try {
         generated = await this.generateQuery(
@@ -1484,7 +1659,9 @@ ${
           userId,
           userName,
           priorSteps,
+          modelContextLength,
         );
+        if (generated.schemaMode) diagnostics.schemaModes.push(generated.schemaMode);
       } catch (error) {
         // A follow-up iteration failing shouldn't throw away the answer we
         // already built from earlier iterations.
@@ -1520,7 +1697,7 @@ ${
       console.log('Generated query:', query);
 
       // Step 2: Execute the query
-      const result = await this.graphql.query({ query, variables });
+      const result = await this.runGraphql({ query, variables });
       console.log('Result:', result);
       if (result.errors) {
         // Check if it's a parse or validation error that we might be able to fix.
@@ -1620,6 +1797,8 @@ ${
         stepQuery = relaxed.query;
         stepData = relaxed.data;
         stepNote = relaxed.note;
+        fetchNotes.push(relaxed.note);
+        diagnostics.relaxedNames.push(relaxed.described);
         allQueries[allQueries.length - 1] = stepQuery;
         executedQueries.add(stepQuery.replace(/\s+/g, ' ').trim());
         console.log(`↪ ${relaxed.note}`);
@@ -1673,7 +1852,32 @@ You have already fetched a value you needed before you could answer${
         combinedData,
         model,
         truncationLimit,
+        fetchNotes,
       );
+
+      // Step 3b: Some answers need no evaluation. Its only use is to find a
+      // reason to query again, and on these it has found bad ones ("verify the
+      // data") far more often than good ones.
+      const skipReason = evaluationSkipReason({
+        firstPass: iteration === 1,
+        query: stepQuery,
+        data: stepData,
+        loosenedName: !!stepNote && fetchNotes.includes(stepNote),
+        resultChars: JSON.stringify(combinedData ?? null).length,
+        truncationLimit: Math.min(truncationLimit, this.lastExplainLimit || truncationLimit),
+      });
+      if (skipReason) {
+        console.log(`✓ Skipping evaluation: ${skipReason}`);
+        diagnostics.evaluationSkipped = skipReason;
+        return {
+          query: allQueries.join('\n---\n'),
+          variables,
+          reasoning,
+          data: combinedData,
+          explanation: finalExplanation,
+          iterations: totalSteps,
+        };
+      }
 
       // Step 4: Evaluate if we have a complete answer
       if (iteration < this.MAX_ITERATIONS) {
@@ -1797,6 +2001,35 @@ You have already fetched a value you needed before you could answer${
 // Pure helpers. Exported for the tests; nothing here talks to the model or the
 // database.
 // ---------------------------------------------------------------------------
+
+/** The schema without its Mutation type, which the pipeline may never use. */
+export function withoutMutationType(schema: string): string {
+  return schema.replace(/^type Mutation\b[^]*?^}\s*$/m, '').trim() + '\n';
+}
+
+/**
+ * Why evaluation can be skipped for this answer, or null when it should run.
+ *
+ * Only for a first pass whose numbers came from the database: a *Count field,
+ * on a result that is not empty and was explained in full. Evaluation exists to
+ * catch an answer that needs another query, and that is not this one. A name
+ * that had to be loosened still goes to evaluation, since the record picked
+ * may not be the one meant.
+ */
+export function evaluationSkipReason(input: {
+  firstPass: boolean;
+  query: string;
+  data: any;
+  loosenedName: boolean;
+  resultChars: number;
+  truncationLimit: number;
+}): string | null {
+  if (!input.firstPass || input.loosenedName) return null;
+  if (!/\b\w+Count\b/.test(input.query)) return null;
+  if (isEmptyResult(input.data)) return null;
+  if (input.resultChars > input.truncationLimit) return null;
+  return 'first pass, counts computed by the database, complete result';
+}
 
 /** True for `contains: ""` (or equals/startsWith), which matches every row. */
 export function hasEmptyStringFilter(query: string): boolean {

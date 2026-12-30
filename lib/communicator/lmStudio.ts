@@ -1,5 +1,7 @@
 // LM Studio client. Moved here from ../SchoolDashboard/lib/communicator so the
 // backend owns the model calls directly.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import type {
   ChatCompletionRequest,
   ChatCompletionResponse,
@@ -34,6 +36,36 @@ function requireEndpoint(): string {
 // Matches what the LLM box loads as its main model since 2026-12-30. Production
 // sets COMMUNICATOR_MODEL explicitly, so this only matters when it is unset.
 const DEFAULT_COMMUNICATOR_MODEL = 'mistralai/mistral-5-nano-preview';
+
+/** One model request, as recorded on the chat's diagnostics. */
+export interface LlmCallRecord {
+  step: string;
+  ms: number;
+  maxTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  finishReason?: string;
+  error?: string;
+}
+
+// Per-request call log. The client is a process-wide singleton serving
+// concurrent questions, so the log cannot live on it; AsyncLocalStorage keeps
+// each question's calls with that question.
+const callLog = new AsyncLocalStorage<{ calls: LlmCallRecord[]; step: string }>();
+
+/** Run fn with every model request it makes appended to calls. */
+export function recordLlmCalls<T>(
+  calls: LlmCallRecord[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  return callLog.run({ calls, step: 'other' }, fn);
+}
+
+/** Label the model requests fn makes. No-op outside recordLlmCalls. */
+export function inLlmStep<T>(step: string, fn: () => Promise<T>): Promise<T> {
+  const store = callLog.getStore();
+  return store ? callLog.run({ calls: store.calls, step }, fn) : fn();
+}
 
 export function getCommunicatorModel(): string {
   const configured = process.env.COMMUNICATOR_MODEL?.trim();
@@ -136,6 +168,35 @@ export class LMStudioClient {
    * Send a chat completion request to LM Studio
    */
   async chatCompletion(
+    request: ChatCompletionRequest,
+  ): Promise<ChatCompletionResponse> {
+    const log = callLog.getStore();
+    if (!log) return this.sendChatCompletion(request);
+
+    const started = Date.now();
+    try {
+      const response = await this.sendChatCompletion(request);
+      log.calls.push({
+        step: log.step,
+        ms: Date.now() - started,
+        maxTokens: request.max_tokens,
+        promptTokens: response.usage?.prompt_tokens,
+        completionTokens: response.usage?.completion_tokens,
+        finishReason: response.choices?.[0]?.finish_reason,
+      });
+      return response;
+    } catch (error) {
+      log.calls.push({
+        step: log.step,
+        ms: Date.now() - started,
+        maxTokens: request.max_tokens,
+        error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      });
+      throw error;
+    }
+  }
+
+  private async sendChatCompletion(
     request: ChatCompletionRequest,
   ): Promise<ChatCompletionResponse> {
     const response = await fetch(`${this.baseUrl}/chat/completions`, {
