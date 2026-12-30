@@ -634,6 +634,13 @@ PBIS Card Rules:
   query { users(where: { isStudent: { equals: true } }) { id name studentPbisCardsCount } }
 - When a TEACHER asks "how many PBIS cards have I given", use teacherPbisCardsCount,
   or query the pbisCards list filtered by teacher if you need the individual cards.
+- Staff members are on BOTH ends of cards: they give cards to students
+  (teacherPbisCardsCount), give cards to other staff (staffPbisCardsGivenCount)
+  and receive cards from other staff (staffPbisCardsReceivedCount). When a
+  question about a staff member's "cards" does not say which, select all three so
+  the answer can report each one separately:
+  query { users(where: { name: { contains: "Griffith", mode: insensitive }, isStaff: { equals: true } }) { id name teacherPbisCardsCount staffPbisCardsGivenCount staffPbisCardsReceivedCount } }
+  For a student, "cards" means cards received: studentPbisCardsCount.
 - Do not invent stored count fields such as PbisCardCount, YearPbisCount or
   taPbisCardCount. They were removed; only the relationship counts above exist.
 
@@ -743,6 +750,16 @@ Name and Display Rules:
   users(where: { OR: [{ name: { contains: "Griffith", mode: insensitive } }, { name: { contains: "Chitambar", mode: insensitive } }] }) { id name }
 - If more than one person matches a last name, keep them all in the result and
   let the explanation say which one matches the question, or that it is unclear.
+- When the question asks for a count about named people ("compare cards between
+  Ted Chitambar and Dan Griffith", "how many callbacks has Jessica Maurice
+  assigned"), do it in ONE query: filter by last name and select the name AND the
+  count fields in the same query. Do NOT fetch their ids first and set
+  needs_followup - the name filter already picks the people, and the extra step
+  only costs time:
+  WRONG:   users(where: { OR: [...last names...] }) { id name }   then a second query by id
+  CORRECT: users(where: { OR: [{ name: { contains: "Chitambar", mode: insensitive } }, { name: { contains: "Griffith", mode: insensitive } }], isStaff: { equals: true } }) { id name teacherPbisCardsCount staffPbisCardsGivenCount staffPbisCardsReceivedCount }
+  Any date range goes inside each count field's where, exactly as it would for
+  one person.
 - For teacher/student relationships: questions like "what teachers does John Smith have" mean checking block1Teacher, block2Teacher, etc.
 - For class rosters: questions like "what students does Mr Smith have" mean checking block1Students, block2Students, etc.
 
@@ -1026,6 +1043,16 @@ Call the generate_graphql_query tool with a "query" argument whose value is the 
     // explanation presented "Daniel Griffith" as an exact match for "Dan".
     notes: string[] = [],
   ): Promise<string> {
+    // What each field in the query means, from the schema's own descriptions.
+    // Without it a staff member's teacherPbisCardsCount (cards GIVEN to
+    // students, all time) was reported as "728 PBIS cards".
+    let fieldMeanings: string[] = [];
+    try {
+      fieldMeanings = describeQueryFields(query, await this.graphql.getSchema());
+    } catch (error) {
+      console.warn('Could not load field descriptions for the explanation:', error);
+    }
+
     // Check if already truncated, if not truncate
     const alreadyTruncated = results._truncated === true;
     const originalSize = JSON.stringify(results).length;
@@ -1061,7 +1088,14 @@ Name Display Rules:
 Terminology Rules:
 11. Use "callback assignment" or "late assignment" instead of just "callback" when explaining to make it clear
 12. Example: "John Smith has 3 callback assignments" or "Sarah Jones has 2 late assignments" (NOT "John Smith has 3 callbacks")
-13. PBIS cards can be referred to as "PBIS cards" or "positive behavior cards"
+13. PBIS cards can be referred to as "PBIS cards" or "positive behavior cards". Every PBIS
+    number MUST say which way the cards went, because staff both give and receive them:
+    "gave 728 PBIS cards to students", "received 39 PBIS cards from other staff",
+    "gave 12 PBIS cards to other staff", "received 40 PBIS cards" (a student). NEVER write
+    "Ted Chitambar has 728 PBIS cards" - for a staff member that could mean either.
+    Use the field meanings given with the results, and say what time span each count
+    covers: a count with no date filter covers ALL TIME, so say "all time" or "since
+    records began", not "this year".
 
 Counting And Ranking Rules (CRITICAL - this is where answers go wrong):
 14. You CANNOT reliably count how many rows share a value by reading them, and
@@ -1107,6 +1141,13 @@ Query Results${wasTruncated ? ' (truncated for brevity)' : ''}:
 ${JSON.stringify(truncatedResults, null, 2)}
 \`\`\`
 ${
+  fieldMeanings.length > 0
+    ? `
+What the fields in the results mean (use these words, not your own guess):
+${fieldMeanings.map((m) => `- ${m}`).join('\n')}
+`
+    : ''
+}${
   notes.length > 0
     ? `
 How this data was fetched (tell the reader where it matters):
@@ -2001,6 +2042,48 @@ You have already fetched a value you needed before you could answer${
 // Pure helpers. Exported for the tests; nothing here talks to the model or the
 // database.
 // ---------------------------------------------------------------------------
+
+/**
+ * Field descriptions from the schema for the fields a query selects, so the
+ * explanation can say what a number actually counts. Takes the first two
+ * sentences of each description and, for a *Count field, says whether this
+ * query filtered it or it covers all time.
+ */
+export function describeQueryFields(
+  query: string,
+  schema: string,
+  limit = 12,
+): string[] {
+  const descriptions = new Map<string, string>();
+  const re = /"""\s*([^]*?)\s*"""\s*\n\s*(\w+)\s*[(:]/g;
+  for (let m; (m = re.exec(schema)); ) {
+    const [, text, field] = m;
+    if (!field || !text || descriptions.has(field)) continue;
+    const sentences = text.replace(/\s+/g, ' ').match(/[^.!?]+[.!?]+/g) ?? [text];
+    descriptions.set(field, sentences.slice(0, 2).join('').trim().slice(0, 300));
+  }
+
+  // Selected field names: identifiers that are not argument keys (followed by
+  // ":") or inside quoted values.
+  const withoutStrings = query.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of withoutStrings.matchAll(/\b([A-Za-z_]\w*)\b(?!\s*:)/g)) {
+    const field = m[1]!;
+    if (seen.has(field) || !descriptions.has(field)) continue;
+    seen.add(field);
+    let line = `${field}: ${descriptions.get(field)}`;
+    if (/Count$/.test(field)) {
+      const called = new RegExp(`\\b${field}\\s*\\(`).test(withoutStrings);
+      line += called
+        ? ' (this query passed a filter; say what it covers)'
+        : ' (this query passed NO filter, so this count covers ALL TIME)';
+    }
+    out.push(line);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
 
 /** The schema without its Mutation type, which the pipeline may never use. */
 export function withoutMutationType(schema: string): string {
