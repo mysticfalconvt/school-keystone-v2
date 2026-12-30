@@ -27,6 +27,7 @@ import {
 import {
   QueryGeneratorService,
   collectNames,
+  describeQueryFields,
   evaluationSkipReason,
   hasEmptyStringFilter,
   isContextOverflowError,
@@ -852,5 +853,131 @@ describe('diagnostics', () => {
     assert.match(error.message, /model down/);
     assert.ok(error.diagnostics, 'diagnostics travel with the error');
     assert.equal(typeof error.diagnostics.totalMs, 'number');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Third round: say what a number counts. "Ted Chitambar has 728 PBIS cards" was
+// teacherPbisCardsCount - cards he GAVE to students, all time - and staff both
+// give and receive cards, so the bare number meant nothing.
+// ---------------------------------------------------------------------------
+
+describe('field meanings for the explanation', () => {
+  const SCHEMA = `type User {
+  id: ID
+  name: String
+  """
+  Live count of PBIS cards this staff member has GIVEN to students. With no argument it counts every card they have ever given, not this term. Extra sentence that is dropped.
+  """
+  teacherPbisCardsCount(where: PbisCardWhereInput! = {}): Int
+  """
+  Live count of staff-to-staff PBIS cards this person has received. All time unless you pass a dateGiven filter.
+  """
+  staffPbisCardsReceivedCount(where: StaffPbisCardWhereInput! = {}): Int
+}`;
+
+  test('describes the fields the query selects, two sentences each', () => {
+    const out = describeQueryFields('query { users { id name teacherPbisCardsCount } }', SCHEMA);
+    assert.equal(out.length, 1);
+    assert.match(out[0]!, /^teacherPbisCardsCount: Live count of PBIS cards this staff member has GIVEN to students\./);
+    assert.doesNotMatch(out[0]!, /Extra sentence/);
+  });
+
+  test('says when a count covers all time and when it was filtered', () => {
+    const [unfiltered] = describeQueryFields('query { users { teacherPbisCardsCount } }', SCHEMA);
+    assert.match(unfiltered!, /NO filter, so this count covers ALL TIME/);
+    const [filtered] = describeQueryFields(
+      'query { users { teacherPbisCardsCount(where: { dateGiven: { gte: "2026-09-01" } }) } }',
+      SCHEMA,
+    );
+    assert.match(filtered!, /passed a filter/);
+  });
+
+  test('ignores argument keys and quoted values', () => {
+    const out = describeQueryFields(
+      'query { users(where: { name: { contains: "teacherPbisCardsCount" } }) { id name } }',
+      SCHEMA,
+    );
+    assert.deepEqual(out, []);
+  });
+
+  test('every field the real schema describes is found', async () => {
+    const { readFileSync } = await import('node:fs');
+    const schema = readFileSync('lib/communicator/schema.graphql', 'utf8');
+    const out = describeQueryFields(
+      'query { users { name teacherPbisCardsCount studentPbisCardsCount staffPbisCardsGivenCount staffPbisCardsReceivedCount callbackAssignedCount } }',
+      schema,
+    );
+    assert.deepEqual(
+      out.map((l) => l.split(':')[0]),
+      ['teacherPbisCardsCount', 'studentPbisCardsCount', 'staffPbisCardsGivenCount', 'staffPbisCardsReceivedCount', 'callbackAssignedCount'],
+    );
+    assert.match(out[0]!, /GIVEN to students/);
+    assert.match(out[1]!, /RECEIVED/);
+  });
+
+  test('the explanation prompt carries them, with the direction rule', async () => {
+    const { service } = build();
+    (service as any).graphql.getSchema = async () => SCHEMA;
+    const requests: any[] = [];
+    const original = lmStudio.chatCompletion;
+    lmStudio.chatCompletion = (async (req: any) => {
+      requests.push(req);
+      return { choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }] };
+    }) as any;
+    try {
+      await quietly(() =>
+        service.explainResults('compare cards', 'query { users { name teacherPbisCardsCount } }', { users: [] }, 'm', 100000),
+      );
+    } finally {
+      lmStudio.chatCompletion = original;
+    }
+    const [system, user] = [requests[0].messages[0].content, requests[0].messages[1].content];
+    assert.match(user, /What the fields in the results mean[^]*teacherPbisCardsCount: Live count of PBIS cards this staff member has GIVEN/);
+    assert.match(system, /MUST say which way the cards went/);
+    assert.match(system, /ALL TIME/);
+  });
+
+  test('a schema that cannot be loaded does not fail the explanation', async () => {
+    const { service } = build();
+    (service as any).graphql.getSchema = async () => {
+      throw new Error('schema missing');
+    };
+    const original = lmStudio.chatCompletion;
+    lmStudio.chatCompletion = (async () => ({
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'fine' } }],
+    })) as any;
+    try {
+      const out = await quietly(() => service.explainResults('q', 'query { a }', { a: 1 }, 'm', 100000));
+      assert.equal(out, 'fine');
+    } finally {
+      lmStudio.chatCompletion = original;
+    }
+  });
+});
+
+describe('generation prompt: card direction and one-query comparisons', () => {
+  test('tells the model to select all three staff card counts and not to look ids up first', async () => {
+    const { service } = build();
+    let system = '';
+    service.identifyRelevantTypes = (async () => ({ types: ['User'], reasoning: '' })) as any;
+    const original = lmStudio.chatCompletionWithTools;
+    lmStudio.chatCompletionWithTools = (async (req: any) => {
+      system = req.messages[0].content;
+      return {
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: '', tool_calls: [
+          { id: '1', type: 'function', function: { name: 'generate_graphql_query', arguments: '{"query":"query { usersCount }"}' } },
+        ] } }],
+      };
+    }) as any;
+    try {
+      await quietly(() => service.generateQuery('compare cards', 'm'));
+    } finally {
+      lmStudio.chatCompletionWithTools = original;
+    }
+    assert.match(system, /Staff members are on BOTH ends of cards/);
+    assert.match(system, /select all three/);
+    assert.match(system, /do it in ONE query/);
+    assert.match(system, /Do NOT fetch their ids first/);
   });
 });
